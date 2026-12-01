@@ -5,9 +5,13 @@ Fetches live Opta stats (xG90, xA90, minutes, fixture, penalties) directly from 
 
 import os
 import json
+import math
 import time
+import collections
 import urllib.request
 from typing import Dict, List, Optional, Any
+
+import numpy as np
 
 from player import PlayerProfile, Position
 
@@ -18,14 +22,17 @@ class FPLApiClient:
     BOOTSTRAP_URL = "https://fantasy.premierleague.com/api/bootstrap-static/"
     FIXTURES_URL = "https://fantasy.premierleague.com/api/fixtures/?future=1"
 
-    def __init__(self, cache_dir: str = ".fpl_cache", cache_ttl_seconds: int = 3600):
+    def __init__(self, cache_dir: str = ".fpl_cache", cache_ttl_seconds: int = 3600, offline: bool = False):
         self.cache_dir = cache_dir
         self.cache_ttl = cache_ttl_seconds
+        self.offline = offline
         os.makedirs(self.cache_dir, exist_ok=True)
         self._bootstrap_data: Optional[Dict[str, Any]] = None
         self._fixtures_data: Optional[List[Dict[str, Any]]] = None
         self._past_histories_data: Optional[Dict[str, Any]] = None
         self._recent_histories_data: Optional[Dict[str, Any]] = None
+        self._team_ratings_data: Optional[Dict[str, Any]] = None
+        self._minutes_models: Optional[Dict[str, Any]] = None
         self._eye_test_manager = None
 
     @property
@@ -45,12 +52,15 @@ class FPLApiClient:
         # Check cache validity
         if not force_refresh and os.path.exists(cache_path):
             file_age = time.time() - os.path.getmtime(cache_path)
-            if file_age < self.cache_ttl:
+            if self.offline or file_age < self.cache_ttl:
                 try:
                     with open(cache_path, "r", encoding="utf-8") as f:
                         return json.load(f)
                 except Exception:
                     pass  # Fall back to live fetch if cache read fails
+
+        if self.offline:
+            raise FileNotFoundError(f"Offline cache miss for {cache_path}")
 
         # Live HTTP fetch
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (FPL-MonteCarlo/1.0)"})
@@ -115,6 +125,107 @@ class FPLApiClient:
                 self._recent_histories_data = {}
         return self._recent_histories_data
 
+    def _fit_logistic_regression(self, X: np.ndarray, y: np.ndarray, l2: float = 10.0, iters: int = 25) -> np.ndarray:
+        """Fit L2-regularized logistic regression via damped Newton-Raphson (IRLS)."""
+        w = np.zeros(X.shape[1], dtype=float)
+        reg = np.diag(np.r_[0.0, np.full(X.shape[1] - 1, l2)])
+        for _ in range(iters):
+            z = np.clip(X @ w, -20.0, 20.0)
+            p = 1.0 / (1.0 + np.exp(-z))
+            grad = X.T @ (p - y) + reg @ w
+            H = (X.T * (p * (1.0 - p) + 1e-6)) @ X + reg
+            step = np.linalg.solve(H, grad)
+            w -= step
+            if np.max(np.abs(step)) < 1e-5:
+                break
+        return w
+
+    @staticmethod
+    def _extract_minutes_features(prev_rounds: List[Dict[str, Any]], position: str, team_churn: float) -> np.ndarray:
+        n = len(prev_rounds)
+        l1_s = float(prev_rounds[-1].get("starts", 0)) if n >= 1 else 0.0
+        l1_m = float(prev_rounds[-1].get("minutes", 0)) / 90.0 if n >= 1 else 0.0
+        l1_sub = 1.0 if (n >= 1 and prev_rounds[-1].get("starts", 0) == 0 and prev_rounds[-1].get("minutes", 0) > 0) else 0.0
+        l3 = prev_rounds[-3:] if n >= 1 else []
+        l5 = prev_rounds[-5:] if n >= 1 else []
+        s3 = sum(x.get("starts", 0) for x in l3) / max(1, len(l3))
+        s5 = sum(x.get("starts", 0) for x in l5) / max(1, len(l5))
+        m3 = sum(x.get("minutes", 0) for x in l3) / (90.0 * max(1, len(l3)))
+        sub3 = sum(1 for x in l3 if x.get("starts", 0) == 0 and x.get("minutes", 0) > 0) / max(1, len(l3))
+        played_l5 = 1.0 if any(x.get("minutes", 0) > 0 for x in l5) else 0.0
+        sea_m = sum(x.get("minutes", 0) for x in prev_rounds)
+        sea_s_rate = sum(x.get("starts", 0) for x in prev_rounds) / max(1.0, float(n))
+        return np.array([
+            1.0, l1_s, l1_m, l1_sub, s3, s5, m3, sub3, played_l5,
+            sea_s_rate, min(1.0, sea_m / 450.0), team_churn,
+            1.0 if position == "GKP" else 0.0,
+            1.0 if position == "DEF" else 0.0,
+            1.0 if position == "FWD" else 0.0,
+        ], dtype=float)
+
+    def _get_minutes_models(self) -> Dict[str, Any]:
+        """Fit expanding-window start & sub-on logistic models and team churn rates from player_histories."""
+        if self._minutes_models is not None:
+            return self._minutes_models
+
+        histories = self.get_recent_histories()
+        boot = self.get_bootstrap()
+        pos_map = self.get_positions_map()
+        p_info = {p["id"]: (pos_map.get(p["element_type"], "MID"), p["team"]) for p in boot["elements"]}
+
+        t_cnt: Dict[int, List[int]] = collections.defaultdict(lambda: [0, 0])
+        X_st, y_st, X_sub, y_sub = [], [], [], []
+
+        for pid_s, gs in histories.items():
+            pid = int(pid_s)
+            if pid not in p_info or len(gs) < 2:
+                continue
+            pos, tid = p_info[pid]
+            gs_sorted = sorted(gs, key=lambda x: x.get("round", 0))
+            for i in range(1, len(gs_sorted)):
+                if gs_sorted[i - 1].get("starts", 0) == 1:
+                    t_cnt[tid][0] += 1
+                    t_cnt[tid][1] += (1 - gs_sorted[i].get("starts", 0))
+
+        team_churn = {
+            tid: (ben + 0.16 * 40.0) / (tot + 40.0)
+            for tid, (tot, ben) in t_cnt.items()
+        }
+
+        for pid_s, gs in histories.items():
+            pid = int(pid_s)
+            if pid not in p_info or len(gs) < 2:
+                continue
+            pos, tid = p_info[pid]
+            churn = team_churn.get(tid, 0.16)
+            gs_sorted = sorted(gs, key=lambda x: x.get("round", 0))
+            for i in range(1, len(gs_sorted)):
+                g = gs_sorted[i]
+                prev = gs_sorted[:i]
+                feat = self._extract_minutes_features(prev, pos, churn)
+                X_st.append(feat)
+                y_st.append(float(g.get("starts", 0)))
+                if g.get("starts", 0) == 0 and any(x.get("minutes", 0) > 0 for x in prev[-5:]):
+                    X_sub.append(feat)
+                    y_sub.append(1.0 if g.get("minutes", 0) > 0 else 0.0)
+
+        if len(X_st) >= 200 and len(X_sub) >= 50:
+            w_start = self._fit_logistic_regression(np.array(X_st), np.array(y_st), l2=10.0)
+            w_sub = self._fit_logistic_regression(np.array(X_sub), np.array(y_sub), l2=10.0)
+            ready = True
+        else:
+            w_start = None
+            w_sub = None
+            ready = False
+
+        self._minutes_models = {
+            "ready": ready,
+            "w_start": w_start,
+            "w_sub": w_sub,
+            "team_churn": team_churn,
+        }
+        return self._minutes_models
+
     def search_players(self, query: str, limit: int = 8) -> List[Dict[str, Any]]:
         """Search players by query across web_name, first_name, and second_name."""
         data = self.get_bootstrap()
@@ -160,12 +271,131 @@ class FPLApiClient:
                 return p
         return None
 
-    def get_team_ratings(self) -> Dict[str, Any]:
+    def _fit_poisson_team_model(
+        self,
+        data: Dict[str, Any],
+        teams: Dict[int, str],
+        team_ids: List[int],
+        defensive_priors: Dict[str, float],
+        half_life: float = 6.0,
+        l2: float = 3.0,
+        xg_weight: float = 0.80,
+    ) -> Dict[str, Any]:
+        """Fit time-decayed Poisson team attack/defense + home-advantage model on match-level xG and goals."""
+        histories = self.get_recent_histories()
+        if not histories or not team_ids:
+            return {"ready": False, "mu": math.log(1.35), "home_adv": 0.16, "att": {}, "def": {}}
+
+        p_team = {p["id"]: p["team"] for p in data["elements"]}
+        half: Dict[tuple, List[Any]] = {}
+        for pid_s, gs in histories.items():
+            pid = int(pid_s)
+            tid = p_team.get(pid)
+            if tid is None:
+                continue
+            for g in gs:
+                fid = g.get("fixture_id")
+                rd = g.get("round", 0)
+                if not fid or not rd:
+                    continue
+                key = (rd, fid, tid)
+                if key not in half:
+                    wh = bool(g.get("was_home"))
+                    th, ta = g.get("team_h_score"), g.get("team_a_score")
+                    gf = th if wh else ta
+                    ga = ta if wh else th
+                    half[key] = [g.get("opponent_id"), wh, gf, ga, 0.0]
+                half[key][4] += float(g.get("expected_goals") or 0.0)
+
+        matches = []
+        for (rd, fid, tid), (oid, wh, gf, ga, xgf) in half.items():
+            if not wh or (rd, fid, oid) not in half:
+                continue
+            xga = half[(rd, fid, oid)][4]
+            matches.append({"round": rd, "home": tid, "away": oid, "hg": gf, "ag": ga, "hxg": xgf, "axg": xga})
+
+        if len(matches) < 20:
+            return {"ready": False, "mu": math.log(1.35), "home_adv": 0.16, "att": {}, "def": {}}
+
+        idx = {t: i for i, t in enumerate(team_ids)}
+        T = len(team_ids)
+        max_r = max(m["round"] for m in matches)
+        theta = np.zeros(2 + 2 * T, dtype=float)
+        theta[0] = math.log(1.35)
+        theta[1] = 0.16
+
+        prior_vals = []
+        for tid in team_ids:
+            t_name = teams.get(tid, "")
+            p_xgc = defensive_priors.get(t_name, 1.45)
+            if t_name not in defensive_priors:
+                for k, v in defensive_priors.items():
+                    if k.lower() in t_name.lower():
+                        p_xgc = v
+                        break
+            prior_vals.append(math.log(max(0.5, p_xgc) / 1.40))
+        p_def = np.array(prior_vals, dtype=float) - float(np.mean(prior_vals))
+        theta[2 + T:] = p_def
+
+        rows = []
+        for m in matches:
+            if m["home"] not in idx or m["away"] not in idx:
+                continue
+            w = 0.5 ** ((max_r - m["round"]) / half_life)
+            yh = xg_weight * m["hxg"] + (1.0 - xg_weight) * (m["hg"] if m["hg"] is not None else m["hxg"])
+            ya = xg_weight * m["axg"] + (1.0 - xg_weight) * (m["ag"] if m["ag"] is not None else m["axg"])
+            rows.append((idx[m["home"]], idx[m["away"]], w, yh, ya))
+
+        for _ in range(40):
+            grad = np.zeros_like(theta)
+            H = np.zeros((len(theta), len(theta)), dtype=float)
+            mu, ha = theta[0], theta[1]
+            att, dfn = theta[2:2 + T], theta[2 + T:]
+            for hi, ai, w, yh, ya in rows:
+                lh = math.exp(float(np.clip(mu + ha + att[hi] + dfn[ai], -3.0, 3.0)))
+                la = math.exp(float(np.clip(mu + att[ai] + dfn[hi], -3.0, 3.0)))
+                dh = w * (lh - yh)
+                wh_w = w * lh
+                for r in (0, 1, 2 + hi, 2 + T + ai):
+                    grad[r] += dh
+                    for c in (0, 1, 2 + hi, 2 + T + ai):
+                        H[r, c] += wh_w
+                da = w * (la - ya)
+                wa_w = w * la
+                for r in (0, 2 + ai, 2 + T + hi):
+                    grad[r] += da
+                    for c in (0, 2 + ai, 2 + T + hi):
+                        H[r, c] += wa_w
+            for j in range(T):
+                grad[2 + j] += l2 * att[j]
+                H[2 + j, 2 + j] += l2
+                grad[2 + T + j] += l2 * (dfn[j] - p_def[j])
+                H[2 + T + j, 2 + T + j] += l2
+            H[0, 0] += 1e-4
+            H[1, 1] += 1e-2
+            step = np.linalg.solve(H, grad)
+            theta -= step
+            theta[2:2 + T] -= np.mean(theta[2:2 + T])
+            theta[2 + T:] -= np.mean(theta[2 + T:])
+            if np.max(np.abs(step)) < 1e-5:
+                break
+
+        return {
+            "ready": True,
+            "mu": round(float(theta[0]), 4),
+            "home_adv": round(float(theta[1]), 4),
+            "att": {tid: round(float(theta[2 + idx[tid]]), 4) for tid in team_ids},
+            "def": {tid: round(float(theta[2 + T + idx[tid]]), 4) for tid in team_ids},
+        }
+
+    def get_team_ratings(self, force_recompute: bool = False) -> Dict[str, Any]:
         """
         Calculate relative attacking and defensive ratings for all 20 Premier League teams.
         Returns team stats, defense ratios vs league average, and attack ratios vs league average.
         Incorporates club-tier defensive baseline priors to regularize early-season volatility.
         """
+        if self._team_ratings_data is not None and not force_recompute:
+            return self._team_ratings_data
         data = self.get_bootstrap()
         teams = self.get_teams_map()
 
@@ -203,63 +433,59 @@ class FPLApiClient:
             "Southampton": 1.75,
         }
         
+        team_ids = sorted(teams.keys())
+        poisson_model = self._fit_poisson_team_model(
+            data=data,
+            teams=teams,
+            team_ids=team_ids,
+            defensive_priors=defensive_priors,
+        )
+
         team_ratings = {}
         for t_id, t_name in teams.items():
-            # Defense: xGC per 90 from starting goalkeepers/defenders
             gkps = [p for p in data["elements"] if p["team"] == t_id and p["element_type"] == 1 and p["minutes"] > 0]
             if gkps:
                 main_gk = max(gkps, key=lambda x: x["minutes"])
                 raw_xgc90 = float(main_gk["expected_goals_conceded_per_90"])
                 gk_mins = main_gk["minutes"]
-                actual_gc = int(main_gk.get("goals_conceded") or 0)
                 actual_cs = int(main_gk.get("clean_sheets") or 0)
-                expected_gc = float(main_gk.get("expected_goals_conceded") or 0.0)
             else:
                 raw_xgc90 = 1.45
                 gk_mins = 0
-                actual_gc = 0
                 actual_cs = 0
-                expected_gc = 0.0
-
-            # 2. Blend Team Defense Rating with Long-Term / Historical Baselines (1,080 mins window)
-            def_sample_mins = 1080.0
-            def_weight = min(1.0, max(0.0, gk_mins / def_sample_mins))
-            
-            prior_xgc = defensive_priors.get(t_name, 1.45)
-            if t_name not in defensive_priors:
-                for k, v in defensive_priors.items():
-                    if k.lower() in t_name.lower():
-                        prior_xgc = v
-                        break
-            blended_xgc90 = (raw_xgc90 * def_weight) + (prior_xgc * (1.0 - def_weight))
-
-            # 4. Empirical Goals Conceded conversion ratio vs expected
-            if expected_gc > 0.5:
-                raw_gc_ratio = actual_gc / expected_gc
-            else:
-                raw_gc_ratio = 1.0
-            
-            gc_weight = min(1.0, max(0.0, gk_mins / 1080.0))
-            regressed_gc_factor = (raw_gc_ratio * gc_weight) + (1.0 * (1.0 - gc_weight))
-            regressed_gc_factor = max(0.75, min(1.35, regressed_gc_factor))
 
             matches_played = max(1.0, gk_mins / 90.0)
             empirical_cs_rate = actual_cs / matches_played
 
-            # Attack: team xG per 90
-            team_elements = [p for p in data["elements"] if p["team"] == t_id]
-            total_xg = sum(float(p.get("expected_goals") or 0) for p in team_elements)
-            total_mins = sum(p["minutes"] for p in team_elements)
-            xg90 = (total_xg / max(1.0, total_mins / 10.0)) * 90 if total_mins > 0 else 1.35
+            if poisson_model["ready"]:
+                mu = poisson_model["mu"]
+                ha = poisson_model["home_adv"]
+                att_log = poisson_model["att"].get(t_id, 0.0)
+                def_log = poisson_model["def"].get(t_id, 0.0)
+                xgc90 = math.exp(mu + 0.5 * ha + def_log)
+                xg90 = math.exp(mu + 0.5 * ha + att_log)
+            else:
+                prior_xgc = defensive_priors.get(t_name, 1.45)
+                if t_name not in defensive_priors:
+                    for k, v in defensive_priors.items():
+                        if k.lower() in t_name.lower():
+                            prior_xgc = v
+                            break
+                def_weight = min(1.0, max(0.0, gk_mins / 1080.0))
+                xgc90 = (raw_xgc90 * def_weight) + (prior_xgc * (1.0 - def_weight))
+                team_elements = [p for p in data["elements"] if p["team"] == t_id]
+                total_xg = sum(float(p.get("expected_goals") or 0) for p in team_elements)
+                total_mins = sum(p["minutes"] for p in team_elements)
+                xg90 = (total_xg / max(1.0, total_mins / 11.0)) * 90 if total_mins > 0 else 1.35
 
             team_ratings[t_id] = {
                 "name": t_name,
-                "xGC90": round(blended_xgc90, 2),
+                "xGC90": round(xgc90, 2),
                 "raw_xGC90": round(raw_xgc90, 2),
                 "xG90": round(xg90, 2),
-                "gc_factor": round(regressed_gc_factor, 2),
+                "gc_factor": 1.0,
                 "empirical_cs_rate": round(empirical_cs_rate, 2),
-                "gk_mins": gk_mins
+                "gk_mins": gk_mins,
             }
 
         avg_xgc = sum(r["xGC90"] for r in team_ratings.values()) / max(1, len(team_ratings))
@@ -273,20 +499,23 @@ class FPLApiClient:
         ratings_result = {
             "teams": team_ratings,
             "avg_xgc": round(avg_xgc, 2),
-            "avg_xg": round(avg_xg, 2)
+            "avg_xg": round(avg_xg, 2),
+            "poisson_model": poisson_model,
         }
 
         try:
             cache_path = os.path.join(self.cache_dir, "team_ratings.json")
             with open(cache_path, "w", encoding="utf-8") as f:
                 json.dump(ratings_result, f, indent=2)
-            fe_path = os.path.join("frontend", ".fpl_cache", "team_ratings.json")
-            if os.path.exists(os.path.dirname(fe_path)):
-                with open(fe_path, "w", encoding="utf-8") as f:
-                    json.dump(ratings_result, f, indent=2)
+            if os.path.normpath(self.cache_dir) == ".fpl_cache":
+                fe_path = os.path.join("frontend", ".fpl_cache", "team_ratings.json")
+                if os.path.exists(os.path.dirname(fe_path)):
+                    with open(fe_path, "w", encoding="utf-8") as f:
+                        json.dump(ratings_result, f, indent=2)
         except Exception:
             pass
 
+        self._team_ratings_data = ratings_result
         return ratings_result
 
     def get_upcoming_fixtures(self, team_id: int, count: int = 1) -> List[Dict[str, Any]]:
@@ -380,154 +609,112 @@ class FPLApiClient:
             is_home = fix["is_home"] if is_home_override is None else is_home_override
             fixture_display = fix["display"]
 
-        # 2. Opponent & Venue Adjustment Multipliers
-        # If opponent concedes more than average (def_ratio > 1), attacker gets boosted!
-        # If opponent is Man City or Arsenal (def_ratio < 0.7), attacker gets scaled down.
+        # 2. Opponent & Venue Adjustment Multipliers (from opponent-adjusted Poisson team model)
         opp_rating = team_ratings.get(opp_id, {"def_ratio": 1.0, "att_ratio": 1.0, "xGC90": 1.45, "xG90": 1.35})
         my_team_rating = team_ratings.get(team_id, {"def_ratio": 1.0, "att_ratio": 1.0, "xGC90": 1.45, "xG90": 1.35})
+        p_mod = ratings_data.get("poisson_model", {})
 
-        # Bounded between 0.45 and 1.65 to prevent extreme low-sample distortion
-        opp_def_ratio = max(0.45, min(1.65, opp_rating.get("def_ratio", 1.0)))
-        opp_att_ratio = max(0.45, min(1.65, opp_rating.get("att_ratio", 1.0)))
+        if p_mod.get("ready") and opp_id in p_mod.get("def", {}) and team_id in p_mod.get("def", {}):
+            ha = p_mod["home_adv"]
+            opp_def_ratio = max(0.55, min(1.55, math.exp(p_mod["def"][opp_id])))
+            opp_att_ratio = max(0.55, min(1.55, math.exp(p_mod["att"].get(opp_id, 0.0))))
+            venue_att_mult = math.exp(0.5 * ha) if is_home else math.exp(-0.5 * ha)
+            # Player's own base npxG90/xA90 already embeds their club's attack, so scale only by opponent defense & venue
+            attack_multiplier = opp_def_ratio * venue_att_mult
+        else:
+            opp_def_ratio = max(0.55, min(1.55, opp_rating.get("def_ratio", 1.0)))
+            opp_att_ratio = max(0.55, min(1.55, opp_rating.get("att_ratio", 1.0)))
+            venue_att_mult = 1.08 if is_home else 0.92
+            attack_multiplier = opp_def_ratio * venue_att_mult
 
-        # Home teams historically score ~10% more and concede ~10% less
-        venue_att_mult = 1.08 if is_home else 0.92
-        venue_def_mult = 0.90 if is_home else 1.10
-
-        my_team_att_ratio = max(0.65, min(1.45, my_team_rating.get("att_ratio", 1.0)))
-        team_att_factor = 0.75 + 0.25 * my_team_att_ratio
-        attack_multiplier = opp_def_ratio * venue_att_mult * team_att_factor
-
-        # 3. Minutes and Rotation estimation (Granular playing-time tiers)
+        # 3. Data-driven Minutes & Rotation Model (expanding-window logistic start/sub + dynamic team churn)
         total_minutes = raw["minutes"]
+        starts_cnt = raw.get("starts", 0)
         status = raw.get("status", "a")
         chance_playing = raw.get("chance_of_playing_next_round")
 
-        if status in ["u", "i", "s"]:
+        pos_start_mins = {"GKP": 90.0, "DEF": 85.0, "MID": 79.0, "FWD": 78.0}.get(position, 80.0)
+        pos_mins_std = {"GKP": 2.0, "DEF": 9.0, "MID": 11.0, "FWD": 11.0}.get(position, 10.0)
+        mins_per_start = (total_minutes / starts_cnt) if starts_cnt > 0 else pos_start_mins
+
+        recent_rounds = sorted(self.get_recent_histories().get(str(raw.get("id")), []), key=lambda x: x.get("round", 0))
+        min_models = self._get_minutes_models()
+        team_churn = min_models["team_churn"].get(team_id, 0.16)
+
+        if status in ["u", "i", "s"] or chance_playing == 0:
             start_prob = 0.0
             sub_on_prob = 0.0
             expected_start_mins = 0.0
             sub_mins_avg = 0.0
-        elif chance_playing is not None and chance_playing < 100:
-            # Official FPL flag (e.g., 75%, 50%, 25%, 0%)
-            flag_prob = chance_playing / 100.0
-            if total_minutes >= 180:
-                start_prob = round(flag_prob * 0.92, 2)
-            elif total_minutes >= 60:
-                start_prob = round(flag_prob * 0.60, 2)
-            elif total_minutes >= 15:
-                start_prob = round(flag_prob * 0.20, 2)
-            else:
-                start_prob = round(flag_prob * 0.05, 2)
-            
-            sub_on_prob = round(max(0.0, (1.0 - start_prob) * (0.60 if total_minutes >= 60 else 0.25) * flag_prob), 2)
-            expected_start_mins = 82.0 if total_minutes >= 180 else (72.0 if total_minutes >= 60 else 60.0)
-            sub_mins_avg = 20.0 if total_minutes >= 60 else 12.0
+            start_mins_std = pos_mins_std
         else:
-            # Unflagged player: estimate from actual season minutes
-            if total_minutes >= 270:
-                start_prob = 0.92
-                expected_start_mins = 84.0
-                sub_on_prob = 0.05
-                sub_mins_avg = 15.0
-            elif total_minutes >= 180:
-                start_prob = 0.82
-                expected_start_mins = 80.0
-                sub_on_prob = 0.12
-                sub_mins_avg = 18.0
-            elif total_minutes >= 60:
-                start_prob = 0.50
-                expected_start_mins = 70.0
-                sub_on_prob = 0.35
-                sub_mins_avg = 20.0
-            elif total_minutes >= 15:
-                start_prob = 0.20
-                expected_start_mins = 65.0
-                sub_on_prob = 0.40
-                sub_mins_avg = 18.0
-            elif total_minutes > 0:
-                # Late substitute / fringe cameos (1 - 14 minutes)
-                start_prob = 0.05
-                expected_start_mins = 60.0
-                sub_on_prob = 0.25
-                sub_mins_avg = 12.0
+            if min_models["ready"] and recent_rounds:
+                feat = self._extract_minutes_features(recent_rounds, position, team_churn)
+                start_prob = float(1.0 / (1.0 + np.exp(-np.clip(feat @ min_models["w_start"], -20.0, 20.0))))
+                sub_cond = float(1.0 / (1.0 + np.exp(-np.clip(feat @ min_models["w_sub"], -20.0, 20.0))))
+                if not any(x.get("minutes", 0) > 0 for x in recent_rounds[-5:]) and total_minutes == 0:
+                    sub_cond = min(sub_cond, 0.05)
+                sub_on_prob = (1.0 - start_prob) * sub_cond
             else:
-                # 0 minutes played all season
-                start_prob = 0.02
-                expected_start_mins = 60.0
-                sub_on_prob = 0.10
-                sub_mins_avg = 10.0
+                # GW1 / missing history fallback
+                if total_minutes >= 270:
+                    start_prob, sub_cond = 0.90, 0.30
+                elif total_minutes >= 180:
+                    start_prob, sub_cond = 0.80, 0.35
+                elif total_minutes >= 60:
+                    start_prob, sub_cond = 0.50, 0.40
+                elif total_minutes >= 15:
+                    start_prob, sub_cond = 0.20, 0.45
+                elif total_minutes > 0:
+                    start_prob, sub_cond = 0.05, 0.25
+                else:
+                    start_prob, sub_cond = 0.02, 0.05
+                sub_on_prob = (1.0 - start_prob) * sub_cond
 
-        # Check recent match trend from player_histories if available (empirical transition matrix)
-        recent_rounds = self.get_recent_histories().get(str(raw.get("id")), [])
-        if recent_rounds and len(recent_rounds) >= 2 and status == "a" and (chance_playing is None or chance_playing == 100):
-            last_2 = recent_rounds[-2:]
-            starts_last_2 = sum(r.get("starts", 0) for r in last_2)
-            mins_last_2 = [r.get("minutes", 0) for r in last_2]
+            # Blend player's empirical minutes-per-start with positional baseline
+            start_mins_weight = min(1.0, starts_cnt / 6.0)
+            expected_start_mins = round(mins_per_start * start_mins_weight + pos_start_mins * (1.0 - start_mins_weight), 1)
+            start_mins_std = pos_mins_std
+            if position != "GKP" and team_churn >= 0.20 and expected_start_mins < 84.0:
+                start_mins_std = max(start_mins_std, 13.0)
 
-            last_3 = recent_rounds[-3:] if len(recent_rounds) >= 3 else recent_rounds
-            starts_last_3 = sum(r.get("starts", 0) for r in last_3)
-            mins_last_3 = [r.get("minutes", 0) for r in last_3]
+            recent_sub_mins = [r.get("minutes", 0) for r in recent_rounds[-6:] if r.get("starts", 0) == 0 and r.get("minutes", 0) > 0]
+            if recent_sub_mins:
+                sub_mins_avg = round(0.5 * (sum(recent_sub_mins) / len(recent_sub_mins)) + 0.5 * 18.5, 1)
+            else:
+                sub_mins_avg = 18.5
 
-            if len(recent_rounds) >= 3 and starts_last_3 == 0:
-                # Started 0 of last 3 matches: empirical next-start rate is 4.7% (80.5% DNP)
-                start_prob = min(start_prob, 0.05)
-                expected_start_mins = 60.0
-                sub_on_prob = 0.15 if max(mins_last_3) > 0 else 0.05
-                sub_mins_avg = 15.0
-            elif starts_last_2 == 0:
-                # Started 0 of last 2 matches: empirical next-start rate is 5.4% (79.2% DNP)
-                start_prob = min(start_prob, 0.08)
-                expected_start_mins = 60.0
-                sub_on_prob = 0.20 if max(mins_last_2) > 0 else 0.08
-                sub_mins_avg = 18.0
-            elif starts_last_2 == 1:
-                # Started 1 of last 2 matches (rotation / contested spot): empirical next-start rate is 51.1%
-                start_prob = min(start_prob, 0.52)
-                expected_start_mins = min(expected_start_mins, 70.0)
-                sub_on_prob = max(sub_on_prob, 0.25)
-                sub_mins_avg = 22.0
-            elif starts_last_2 == 2 and total_minutes >= 120:
-                # Started both of last 2 matches: empirical next-start rate is 87.5%
-                start_prob = max(start_prob, 0.88)
-                expected_start_mins = max(expected_start_mins, 80.0)
+            # Doubt flags: returning regulars (total_minutes>=270) shouldn't be double-penalized for missing last week
+            if chance_playing is not None and chance_playing < 100:
+                base_for_flag = max(start_prob, 0.85 if total_minutes >= 270 else 0.0)
+                if chance_playing <= 25:
+                    start_factor, sub_factor = 0.10, 0.20
+                elif chance_playing <= 50:
+                    start_factor, sub_factor = 0.25, 0.30
+                else:  # 75%
+                    start_factor, sub_factor = 0.44, 0.22
+                start_prob = base_for_flag * start_factor
+                sub_on_prob = min(0.40, (1.0 - start_prob) * sub_factor)
+                expected_start_mins = min(expected_start_mins, 78.0)
 
-        # Point 2: Club-Specific Squad Depth / Early Substitution Factor ("Pep Roulette Multiplier")
-        # Clubs with elite tactical bench depth and high substitution churn (e.g. Man City, Chelsea)
-        HIGH_ROTATION_TEAMS = {"Man City", "Chelsea"}
-        starts_cnt = raw.get("starts", 0)
-        mins_per_start = (total_minutes / max(1, starts_cnt)) if starts_cnt > 0 else (total_minutes / max(1, round(total_minutes / 75.0)))
-
-        start_mins_std = 8.0
-        if team_name in HIGH_ROTATION_TEAMS and position in ["DEF", "MID", "FWD"]:
-            # Check if truly an irreplaceable 90-minute pillar (e.g., Haaland, Palmer, Gvardiol)
-            is_nailed_pillar = (starts_cnt >= 5 and mins_per_start >= 84.0 and total_minutes >= 450)
-            if not is_nailed_pillar:
-                # 1. Dampen start probability slightly to reflect constant rotation risk
-                start_prob = round(min(start_prob, 0.82) * 0.90, 2)
-                # 2. Lower expected starting minutes to reflect frequent 60-70 min tactical hooks
-                expected_start_mins = min(expected_start_mins, 70.0)
-                # 3. Increase standard deviation to 14.0 so bimodal sub-60 min exits (and 45m HT hooks) can be sampled
-                start_mins_std = 14.0
-                # 4. Elevated substitute cameo rate if benched
-                sub_on_prob = max(sub_on_prob, 0.35)
-                sub_mins_avg = min(sub_mins_avg, 22.0)
+            start_prob = round(max(0.0, min(0.98, start_prob)), 3)
+            sub_on_prob = round(max(0.0, min(0.95 - start_prob, sub_on_prob)), 3)
 
         # 4. Attacking Rates (Bayesian regression for low sample sizes + Prior blending + Opponent Defense & Venue scaling)
         raw_xg90 = float(raw.get("expected_goals_per_90") or 0.0)
         raw_xa90 = float(raw.get("expected_assists_per_90") or 0.0)
 
-        # Baseline positional priors
-        pos_default_xg = {"FWD": 0.35, "MID": 0.15, "DEF": 0.05, "GKP": 0.00}.get(position, 0.15)
-        pos_default_xa = {"FWD": 0.15, "MID": 0.15, "DEF": 0.08, "GKP": 0.00}.get(position, 0.12)
+        # Baseline positional priors calibrated to league per-90 rates
+        pos_default_xg = {"FWD": 0.30, "MID": 0.14, "DEF": 0.04, "GKP": 0.00}.get(position, 0.14)
+        pos_default_xa = {"FWD": 0.06, "MID": 0.11, "DEF": 0.05, "GKP": 0.00}.get(position, 0.10)
 
         # Price-informed prior adjustment for new/unproven signings
         cost_m = float(raw.get("now_cost") or 50) / 10.0
         if position == "FWD" and cost_m > 8.0:
             pos_default_xg = min(0.55, pos_default_xg + (cost_m - 8.0) * 0.03)
         elif position == "MID" and cost_m > 7.0:
-            pos_default_xg = min(0.30, pos_default_xg + (cost_m - 7.0) * 0.02)
-            pos_default_xa = min(0.25, pos_default_xa + (cost_m - 7.0) * 0.015)
+            pos_default_xg = min(0.28, pos_default_xg + (cost_m - 7.0) * 0.02)
+            pos_default_xa = min(0.22, pos_default_xa + (cost_m - 7.0) * 0.015)
 
         # Point 3: Blend previous season history (prior-informed regression)
         p_id = raw.get("id")
@@ -550,14 +737,11 @@ class FPLApiClient:
             prior_xg90 = pos_default_xg
             prior_xa90 = pos_default_xa
 
-        # Point 3: Aerial Set-Piece Threat Prior Calibration for Defenders
-        # Elite aerial targets (Gabriel, Vuskovic, Van Hecke, Tarkowski) should not have their attacking
-        # baseline shrunk down to the generic 0.05 defender floor
-        if position == "DEF":
-            threat_val = float(raw.get("threat") or 0.0)
+        # Aerial Set-Piece Threat Prior Calibration for established Defenders (tightened to avoid inflating low-min outliers)
+        if position == "DEF" and total_minutes >= 270:
             threat_rank = int(raw.get("threat_rank_type") or 999)
-            if raw_xg90 >= 0.08 or threat_rank <= 25 or threat_val >= 80.0:
-                def_aerial_prior = min(0.18, max(0.08, raw_xg90 * 0.85))
+            if raw_xg90 >= 0.09 or threat_rank <= 20:
+                def_aerial_prior = min(0.10, max(0.06, raw_xg90 * 0.65))
                 prior_xg90 = max(prior_xg90, def_aerial_prior)
 
         # Point 1: Extended Bayesian shrinkage sample window (1,080 minutes / ~12 matches)
@@ -567,10 +751,9 @@ class FPLApiClient:
         regressed_xg90 = (raw_xg90 * att_weight) + (prior_xg90 * (1.0 - att_weight))
         regressed_xa90 = (raw_xa90 * att_weight) + (prior_xa90 * (1.0 - att_weight))
 
-        # FPL Fantasy Assist scaling: official FPL awards assists on rebounds, deflections, penalties won, and forced own goals.
-        # Across GW4-GW8, actual FPL assists were 1.41x Opta xA; we apply a calibrated 1.35x fantasy assist multiplier.
-        fpl_assist_multiplier = 1.35
-        regressed_xa90 = regressed_xa90 * fpl_assist_multiplier
+        # Position-specific FPL Fantasy Assist scaling (rebounds/penalties won/layoffs differ sharply by role)
+        fpl_assist_mult = {"GKP": 1.00, "DEF": 1.05, "MID": 1.25, "FWD": 2.25}.get(position, 1.25)
+        regressed_xa90 = regressed_xa90 * fpl_assist_mult
 
         pen_order = raw.get("penalties_order")
         is_pen_taker = (pen_order == 1)
@@ -581,35 +764,42 @@ class FPLApiClient:
         else:
             base_npxg90 = regressed_xg90
 
-        # Point 2: Position plausibility ceilings on base rates (FUTURE_LOG Item #1)
-        base_npxg_caps = {"FWD": 1.15, "MID": 0.65, "DEF": 0.25, "GKP": 0.02}
-        base_xa_caps = {"FWD": 0.55, "MID": 0.70, "DEF": 0.45, "GKP": 0.05}
+        if position == "DEF":
+            # Headers and long-range defender efforts convert slightly below raw Opta xG
+            base_npxg90 *= 0.85
+
+        # Position plausibility ceilings on base rates
+        base_npxg_caps = {"FWD": 1.15, "MID": 0.65, "DEF": 0.16, "GKP": 0.02}
+        base_xa_caps = {"FWD": 0.50, "MID": 0.65, "DEF": 0.22, "GKP": 0.05}
         base_npxg90 = min(base_npxg90, base_npxg_caps.get(position, 0.65))
-        regressed_xa90 = min(regressed_xa90, base_xa_caps.get(position, 0.70))
+        regressed_xa90 = min(regressed_xa90, base_xa_caps.get(position, 0.65))
 
         # Apply opponent defense and venue scaling!
         scaled_npxg90 = round(max(0.01, base_npxg90 * attack_multiplier), 2)
         scaled_xa90 = round(max(0.01, regressed_xa90 * attack_multiplier), 2)
 
-        # Point 2: Match-level plausibility ceilings (absolute outer bounds)
-        match_npxg_caps = {"FWD": 1.30, "MID": 0.75, "DEF": 0.35, "GKP": 0.02}
-        match_xa_caps = {"FWD": 0.65, "MID": 0.80, "DEF": 0.55, "GKP": 0.05}
+        # Match-level plausibility ceilings (absolute outer bounds)
+        match_npxg_caps = {"FWD": 1.30, "MID": 0.75, "DEF": 0.22, "GKP": 0.02}
+        match_xa_caps = {"FWD": 0.60, "MID": 0.75, "DEF": 0.30, "GKP": 0.05}
         scaled_npxg90 = min(scaled_npxg90, match_npxg_caps.get(position, 0.75))
-        scaled_xa90 = min(scaled_xa90, match_xa_caps.get(position, 0.80))
+        scaled_xa90 = min(scaled_xa90, match_xa_caps.get(position, 0.75))
 
-        # 5. Defensive Clean Sheet & Goals Conceded (Scaled by Opponent Attack)
-        base_team_xgc = my_team_rating.get("xGC90", 1.20)
-        gc_factor = my_team_rating.get("gc_factor", 1.0)
-        match_team_xgc = round(max(0.3, base_team_xgc * gc_factor * opp_att_ratio * venue_def_mult), 2)
-        
-        # Poisson probability of 0 conceded = exp(-match_team_xgc) blended with empirical clean sheet rate
-        poisson_cs = float(2.71828 ** (-match_team_xgc))
-        emp_cs_rate = my_team_rating.get("empirical_cs_rate", 0.28)
-        gk_mins = my_team_rating.get("gk_mins", 0)
-        # Regress towards league reality (~28% CS) and cap single-match CS probability at 0.48
-        cs_blend_weight = 0.35 * min(1.0, max(0.5, gk_mins / 720.0))
-        clean_sheet_prob = round((1.0 - cs_blend_weight) * poisson_cs + cs_blend_weight * min(0.42, emp_cs_rate), 2)
-        clean_sheet_prob = max(0.05, min(0.48, clean_sheet_prob))
+        # 5. Defensive Clean Sheet & Goals Conceded (Poisson expected goals conceded + Negative Binomial dispersion k=7)
+        if p_mod.get("ready") and team_id in p_mod.get("def", {}) and opp_id in p_mod.get("att", {}):
+            mu = p_mod["mu"]
+            ha = p_mod["home_adv"]
+            match_team_xgc = round(
+                max(0.35, math.exp(mu + (0.0 if is_home else ha) + p_mod["att"][opp_id] + p_mod["def"][team_id])),
+                2,
+            )
+        else:
+            venue_def_mult = 0.90 if is_home else 1.10
+            base_team_xgc = my_team_rating.get("xGC90", 1.35)
+            match_team_xgc = round(max(0.35, base_team_xgc * opp_att_ratio * venue_def_mult), 2)
+
+        nb_shape = 7.0
+        clean_sheet_prob = round((1.0 + match_team_xgc / nb_shape) ** (-nb_shape), 2)
+        clean_sheet_prob = max(0.06, min(0.52, clean_sheet_prob))
 
         # 6. Current FPL Price (£m)
         price_m = round(float(raw.get("now_cost") or 0) / 10.0, 1)
@@ -639,13 +829,20 @@ class FPLApiClient:
             saves_p90 = 0.0
 
         # 8. Defensive Contribution actions per 90 (CBIT / CBIRT)
-        # Regress low-minute samples (< 450 mins) towards position baseline to avoid small-sample distortion
+        # Regress low-minute samples (< 450 mins) towards position/historical baseline
         raw_def_contrib = float(raw.get("defensive_contribution_per_90") or 0.0)
         if position != "GKP":
-            pos_def_baseline = {"DEF": 7.6, "MID": 8.2, "FWD": 4.5}.get(position, 7.6)
+            pos_def_baseline = {"DEF": 7.9, "MID": 7.6, "FWD": 4.0}.get(position, 7.6)
+            prior_def = pos_def_baseline
+            if past_mins >= 450:
+                past_def = sum(float(s.get("defensive_contribution") or 0.0) for s in recent_seasons)
+                if past_def > 0:
+                    hist_def90 = past_def / (past_mins / 90.0)
+                    hist_def_w = min(1.0, past_mins / 1800.0)
+                    prior_def = (hist_def90 * hist_def_w) + (pos_def_baseline * (1.0 - hist_def_w))
             def_sample_mins = 450.0
             def_weight = min(1.0, max(0.0, total_minutes / def_sample_mins))
-            regressed_def_contrib = (raw_def_contrib * def_weight) + (pos_def_baseline * (1.0 - def_weight))
+            regressed_def_contrib = (raw_def_contrib * def_weight) + (prior_def * (1.0 - def_weight))
             scaled_def_contrib = round(regressed_def_contrib * (0.85 + 0.15 * opp_att_ratio), 2)
         else:
             scaled_def_contrib = 0.0
@@ -685,6 +882,27 @@ class FPLApiClient:
                     # Lower defense multiplier means stingier defense -> better clean sheet chance
                     clean_sheet_prob = min(0.48, max(0.05, round(clean_sheet_prob / eye_def_mult, 2)))
 
+        # 9b. Player-specific discipline rates (Bayesian shrinkage from current + past seasons)
+        pos_yc_base = {"GKP": 0.04, "DEF": 0.19, "MID": 0.21, "FWD": 0.17}.get(position, 0.19)
+        pos_rc_base = {"GKP": 0.002, "DEF": 0.009, "MID": 0.009, "FWD": 0.011}.get(position, 0.009)
+        if past_mins >= 450:
+            past_yc = sum(s.get("yellow_cards", 0) for s in recent_seasons)
+            past_rc = sum(s.get("red_cards", 0) for s in recent_seasons)
+            hist_card_w = min(1.0, past_mins / 1800.0)
+            prior_yc = (past_yc / (past_mins / 90.0)) * hist_card_w + pos_yc_base * (1.0 - hist_card_w)
+            prior_rc = (past_rc / (past_mins / 90.0)) * hist_card_w + pos_rc_base * (1.0 - hist_card_w)
+        else:
+            prior_yc = pos_yc_base
+            prior_rc = pos_rc_base
+
+        yc_weight = min(1.0, total_minutes / 900.0)
+        raw_yc90 = (float(raw.get("yellow_cards") or 0) / (total_minutes / 90.0)) if total_minutes >= 45 else prior_yc
+        yellow_card_prob = round(min(0.45, max(0.01, raw_yc90 * yc_weight + prior_yc * (1.0 - yc_weight))), 3)
+
+        rc_weight = min(1.0, total_minutes / 1800.0)
+        raw_rc90 = (float(raw.get("red_cards") or 0) / (total_minutes / 90.0)) if total_minutes >= 90 else prior_rc
+        red_card_prob = round(min(0.04, max(0.001, raw_rc90 * rc_weight + prior_rc * (1.0 - rc_weight))), 4)
+
         return PlayerProfile(
             name=f"{raw['first_name']} {raw['second_name']}",
             position=position,
@@ -705,8 +923,8 @@ class FPLApiClient:
             team_xGC=match_team_xgc,
             saves_per_90=saves_p90,
             defensive_contrib_per_90=scaled_def_contrib,
-            yellow_card_prob=0.10,
-            red_card_prob=0.005,
+            yellow_card_prob=yellow_card_prob,
+            red_card_prob=red_card_prob,
             eye_test_attack_mult=eye_attack_mult,
             eye_test_defense_mult=eye_def_mult,
             eye_test_rating=eye_rating,

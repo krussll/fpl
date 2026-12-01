@@ -198,9 +198,8 @@ def run_all_player_simulations(fixtures_list: List[int] = [1, 3], n_sims: int = 
         t0 = time.time()
         
         if fix_count == 1:
-            tasks = [(e, n_sims) for e in elements]
-            with ProcessPoolExecutor(max_workers=8) as executor:
-                results = list(executor.map(simulate_player_single_fixture, tasks))
+            sim = FPLMonteCarloSimulator(random_seed=42)
+            results = sim.simulate_gameweek_from_client(client, n_simulations=n_sims, use_eye_test=True)
         else:
             tasks = [(e, fix_count, n_sims) for e in elements]
             with ProcessPoolExecutor(max_workers=8) as executor:
@@ -224,6 +223,45 @@ def run_all_player_simulations(fixtures_list: List[int] = [1, 3], n_sims: int = 
             import shutil
             shutil.copy2(cache_file, frontend_cache)
             print(f"[✔] Synced to {frontend_cache}.")
+
+        if fix_count == 1:
+            _archive_gw_predictions(results, bootstrap, n_sims)
+
+
+def _archive_gw_predictions(
+    results: List[Dict[str, Any]],
+    bootstrap: Dict[str, Any],
+    n_sims: int,
+    archive_dir: str = "predictions",
+) -> None:
+    """Persist an immutable per-gameweek snapshot under predictions/gw{N}.json."""
+    from collections import Counter
+
+    events = [
+        p["fixtures"][0]["event"]
+        for p in results
+        if p.get("fixtures") and p["fixtures"][0].get("event") is not None
+    ]
+    if not events:
+        return
+    gw = Counter(events).most_common(1)[0][0]
+    os.makedirs(archive_dir, exist_ok=True)
+    archive_path = os.path.join(archive_dir, f"gw{gw}.json")
+    if os.path.exists(archive_path):
+        print(f"[i] Immutable prediction archive already exists at {archive_path}; leaving untouched.")
+        return
+
+    payload = {
+        "gameweek": gw,
+        "timestamp": time.time(),
+        "simulations": n_sims,
+        "fixtures_count": 1,
+        "players_count": len(results),
+        "players": results,
+    }
+    with open(archive_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+    print(f"[✔] Archived immutable GW{gw} predictions to {archive_path}.")
 
 
 def regenerate_saved_charts(n_sims: int = 10000) -> None:
@@ -389,7 +427,8 @@ if __name__ == "__main__":
     parser.add_argument("--overwrite-eye-test", action="store_true", help="Overwrite existing cached eye-test reports")
     parser.add_argument("--sims", type=int, default=10000, help="Number of Monte Carlo simulations per player (default: 10000)")
     parser.add_argument("--fixtures", type=str, default="1,2,3,4,5", help="Comma-separated fixture horizons (default: 1,2,3,4,5)")
-    parser.add_argument("--skip-charts", action="store_true", help="Skip regenerating PNG charts")
+    parser.add_argument("--with-charts", action="store_true", help="Optionally generate PNG charts (disabled by default)")
+    parser.add_argument("--skip-charts", action="store_true", help="Deprecated no-op; PNG charts are already disabled by default")
     parser.add_argument("--skip-optimizer", action="store_true", help="Skip regenerating optimal squads")
     args = parser.parse_args()
 
@@ -404,7 +443,7 @@ if __name__ == "__main__":
 
     run_all_player_simulations(fixtures_list=fix_list, n_sims=args.sims)
 
-    if not args.skip_charts:
+    if args.with_charts and not args.skip_charts:
         regenerate_saved_charts(n_sims=args.sims)
 
     if not args.skip_optimizer:

@@ -3,7 +3,7 @@ Monte Carlo Simulation Engine for Fantasy Premier League (FPL).
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 import numpy as np
 import matplotlib.pyplot as plt
 
@@ -207,7 +207,83 @@ class FPLMonteCarloSimulator:
     Simulates thousands of potential gameweek outcomes for a player.
     """
     
+    _BONUS_TABLE = {
+        "pen_save": (0.85, 0.10, 0.05, 0.00),
+        "2+_goals": (0.80, 0.17, 0.03, 0.00),
+        "cs_goal_def": (0.55, 0.18, 0.18, 0.09),
+        "cs_assist_def": (0.26, 0.42, 0.21, 0.11),
+        "nocs_goal_def": (0.10, 0.17, 0.13, 0.60),
+        "g_and_a": (0.50, 0.33, 0.08, 0.09),
+        "1_goal_fwd": (0.34, 0.24, 0.09, 0.33),
+        "1_goal_mid": (0.24, 0.18, 0.23, 0.35),
+        "assist_mid": (0.04, 0.12, 0.14, 0.70),
+        "assist_def": (0.00, 0.03, 0.06, 0.91),
+        "assist_fwd": (0.00, 0.03, 0.02, 0.95),
+        "cs_gkp_3+_saves": (0.24, 0.24, 0.15, 0.37),
+        "cs_gkp_low_saves": (0.07, 0.10, 0.07, 0.76),
+        "cs_def": (0.03, 0.08, 0.14, 0.75),
+        "defcon_only": (0.00, 0.00, 0.01, 0.99),
+    }
+
+    @classmethod
+    def _get_bonus_probs(
+        cls,
+        position: str,
+        total_goals: int,
+        assists: int,
+        clean_sheet: bool,
+        goals_conceded: int,
+        saves: int,
+        penalty_saves: int,
+        defcon_pts: int,
+    ) -> Optional[tuple]:
+        """Select empirical [p3, p2, p1, p0] bonus distribution for match outcome."""
+        if position in ("DEF", "GKP") and goals_conceded >= 2 and total_goals == 0 and assists == 0:
+            return None
+        if penalty_saves >= 1:
+            return cls._BONUS_TABLE["pen_save"]
+        if total_goals >= 2:
+            return cls._BONUS_TABLE["2+_goals"]
+        if position == "DEF" and clean_sheet and total_goals >= 1:
+            return cls._BONUS_TABLE["cs_goal_def"]
+        if position == "DEF" and clean_sheet and assists >= 1:
+            return cls._BONUS_TABLE["cs_assist_def"]
+        if position == "DEF" and not clean_sheet and total_goals >= 1:
+            return cls._BONUS_TABLE["nocs_goal_def"]
+        if total_goals == 1 and assists >= 1:
+            return cls._BONUS_TABLE["g_and_a"]
+        if total_goals == 1:
+            return cls._BONUS_TABLE["1_goal_fwd" if position == "FWD" else "1_goal_mid"]
+        if assists >= 1:
+            if position == "DEF":
+                return cls._BONUS_TABLE["assist_def"]
+            if position == "FWD":
+                return cls._BONUS_TABLE["assist_fwd"]
+            return cls._BONUS_TABLE["assist_mid"]
+        if clean_sheet and position == "GKP":
+            return cls._BONUS_TABLE["cs_gkp_3+_saves" if saves >= 3 else "cs_gkp_low_saves"]
+        if clean_sheet and position == "DEF":
+            return cls._BONUS_TABLE["cs_def"]
+        if defcon_pts >= 2 and position in ("DEF", "MID"):
+            return cls._BONUS_TABLE["defcon_only"]
+        return None
+
+    @staticmethod
+    def _sample_bonus(probs: Optional[tuple]) -> int:
+        if probs is None:
+            return 0
+        p3, p2, p1, _ = probs
+        u = np.random.rand()
+        if u < p3:
+            return 3
+        if u < p3 + p2:
+            return 2
+        if u < p3 + p2 + p1:
+            return 1
+        return 0
+
     def __init__(self, random_seed: Optional[int] = None):
+        self._seed = random_seed
         if random_seed is not None:
             np.random.seed(random_seed)
 
@@ -282,24 +358,30 @@ class FPLMonteCarloSimulator:
         # 4. Defensive outcomes (Clean sheets and Goals Conceded)
         clean_sheet = False
         goals_conceded = 0
-        
-        if mins >= 60:
-            # Clean sheet check
-            clean_sheet = (np.random.rand() < player.team_clean_sheet_prob)
-            if clean_sheet:
-                points += ScoringRules.get_clean_sheet_points(player.position)
-                goals_conceded = 0
-            else:
-                # If clean sheet is lost, sample goals conceded (at least 1)
-                # Calibrated zero-truncated Poisson: expected goals when conceding = team_xGC / (1 - CS_prob)
-                expected_when_conceding = max(1.35, player.team_xGC / max(0.01, 1.0 - player.team_clean_sheet_prob))
-                lam_extra = max(0.40, min(2.50, expected_when_conceding - 1.0))
-                extra_gc = np.random.poisson(lam=lam_extra)
-                goals_conceded = 1 + extra_gc
-                
-                # Deductions for defenders and goalkeepers (-1 per 2 goals conceded)
-                if player.position in ["DEF", "GKP"]:
-                    points += (goals_conceded // 2) * ScoringRules.conceded_2_goals
+
+        # Sample full-match opponent goals consistent with team_clean_sheet_prob & team_xGC
+        if np.random.rand() < player.team_clean_sheet_prob:
+            full_match_gc = 0
+        else:
+            expected_when_conceding = max(1.35, player.team_xGC / max(0.01, 1.0 - player.team_clean_sheet_prob))
+            lam_extra = max(0.40, min(2.50, expected_when_conceding - 1.0))
+            full_match_gc = 1 + int(np.random.poisson(lam=lam_extra))
+
+        if full_match_gc == 0:
+            goals_conceded = 0
+        elif mins >= 89:
+            goals_conceded = full_match_gc
+        else:
+            # Only count goals conceded while player was actually on the pitch
+            goals_conceded = int(np.random.binomial(full_match_gc, mins / 90.0))
+
+        if mins >= 60 and goals_conceded == 0:
+            clean_sheet = True
+            points += ScoringRules.get_clean_sheet_points(player.position)
+
+        # FPL deducts -1 per 2 goals conceded while on the pitch regardless of <60 vs >=60 minutes
+        if player.position in ["DEF", "GKP"] and goals_conceded >= 2:
+            points += (goals_conceded // 2) * ScoringRules.conceded_2_goals
 
         # 5. Goalkeeper Saves & Penalty Saves
         saves = 0
@@ -325,10 +407,8 @@ class FPLMonteCarloSimulator:
         if player.position in ["DEF", "MID", "FWD"] and player.defensive_contrib_per_90 > 0:
             effective_def_rate = player.defensive_contrib_per_90 * (mins / 90.0)
             if effective_def_rate > 0.05:
-                # Real-world defensive actions exhibit significant overdispersion (Var ≈ 1.95x Mean)
-                # due to match game state variance (siege defense vs high possession).
-                # Modeled as a Negative Binomial via Gamma-Poisson mixture:
-                dispersion_factor = 1.95
+                # Empirical overdispersion differs by role: DEF var/mean ≈ 1.45, MID/FWD ≈ 1.25
+                dispersion_factor = 1.45 if player.position == "DEF" else 1.25
                 r_disp = max(0.5, effective_def_rate / (dispersion_factor - 1.0))
                 gamma_sample = np.random.gamma(shape=r_disp, scale=(effective_def_rate / r_disp))
                 def_actions = int(np.random.poisson(lam=gamma_sample))
@@ -355,43 +435,18 @@ class FPLMonteCarloSimulator:
             if red_card:
                 points += ScoringRules.red_card
 
-        # 8. Bonus Points System (BPS) Modeling
-        bonus = 0
-        if penalty_saves >= 1:
-            # Penalty save almost always captures maximum 3 bonus points
-            bonus = 3
-        elif total_goals >= 2:
-            bonus = np.random.choice([3, 2], p=[0.75, 0.25])
-        elif clean_sheet and total_goals >= 1 and player.position == "DEF":
-            # Defender with Goal + Clean Sheet (e.g. Gabriel, Van Hecke) virtually guarantees 3 bonus (BPS >= 36)
-            bonus = np.random.choice([3, 2, 1], p=[0.92, 0.06, 0.02])
-        elif clean_sheet and assists >= 1 and player.position == "DEF":
-            # Defender with Assist + Clean Sheet (e.g. Vuskovic) reaches ~27 BPS, capturing 2-3 bonus frequently
-            bonus = np.random.choice([3, 2, 1, 0], p=[0.40, 0.40, 0.15, 0.05])
-        elif not clean_sheet and total_goals >= 1 and player.position == "DEF":
-            # Defender with Goal (12 BPS from goal + open play defensive actions)
-            bonus = np.random.choice([3, 2, 1, 0], p=[0.50, 0.30, 0.15, 0.05])
-        elif total_goals == 1 and assists >= 1:
-            bonus = np.random.choice([3, 2, 1], p=[0.55, 0.35, 0.10])
-        elif total_goals == 1:
-            bonus = np.random.choice([3, 2, 1, 0], p=[0.35, 0.30, 0.15, 0.20])
-        elif assists >= 1:
-            bonus = np.random.choice([2, 1, 0], p=[0.15, 0.25, 0.60])
-        elif clean_sheet and player.position == "GKP":
-            # Goalkeepers with clean sheet: in GW4-GW8, 56.7% took bonus points
-            if saves >= 3:
-                bonus = np.random.choice([3, 2, 1, 0], p=[0.35, 0.35, 0.20, 0.10])
-            else:
-                bonus = np.random.choice([3, 2, 1, 0], p=[0.20, 0.30, 0.20, 0.30])
-        elif clean_sheet and player.position == "DEF":
-            bonus = np.random.choice([3, 2, 1, 0], p=[0.08, 0.18, 0.24, 0.50])
-        elif defcon_pts >= 2 and player.position in ["DEF", "MID"]:
-            # High CBIT or recoveries give a strong boost in BPS
-            bonus = np.random.choice([3, 2, 1, 0], p=[0.12, 0.22, 0.26, 0.40])
-
-        # Defenders and Goalkeepers conceding 2+ goals receive heavy BPS penalties and virtually never take bonus
-        if player.position in ["DEF", "GKP"] and goals_conceded >= 2 and total_goals == 0 and assists == 0:
-            bonus = 0
+        # 8. Bonus Points System (BPS) Modeling (empirically calibrated [3, 2, 1, 0] probabilities)
+        bonus_probs = self._get_bonus_probs(
+            position=player.position,
+            total_goals=total_goals,
+            assists=assists,
+            clean_sheet=clean_sheet,
+            goals_conceded=goals_conceded,
+            saves=saves,
+            penalty_saves=penalty_saves,
+            defcon_pts=defcon_pts,
+        )
+        bonus = self._sample_bonus(bonus_probs)
 
         points += bonus
 
@@ -720,5 +775,368 @@ class FPLMonteCarloSimulator:
         plt.savefig(output_path, dpi=200)
         plt.close()
         return output_path
+
+    def simulate_gameweek_from_client(
+        self,
+        client: Any,
+        n_simulations: int = 10000,
+        use_eye_test: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """
+        Scoreline-first, match-correlated Monte Carlo simulation for an entire gameweek.
+
+        For each upcoming fixture:
+        1. Simulates match scorelines (home_goals, away_goals) via Gamma-Poisson (k=7.0).
+        2. Allocates team goals and assists across on-pitch teammates.
+        3. Derives correlated clean sheets and goals conceded from the shared scoreline.
+        4. Computes simulated FPL BPS per player and awards 3/2/1 bonus by match rank.
+        """
+        import math
+
+        rng = np.random.default_rng(self._seed)
+        boot = client.get_bootstrap()
+        pos_map = client.get_positions_map()
+        teams_map = client.get_teams_map()
+        ratings_data = client.get_team_ratings()
+        p_mod = ratings_data.get("poisson_model", {})
+
+        # Build profiles and group players by upcoming fixture key
+        player_entries = []
+        fixture_groups: Dict[tuple, List[int]] = {}
+        team_next_fix: Dict[int, Dict[str, Any]] = {}
+
+        for raw in boot["elements"]:
+            tid = raw["team"]
+            if tid not in team_next_fix:
+                team_next_fix[tid] = client.get_upcoming_fixtures(tid, count=1)[0]
+            fix = team_next_fix[tid]
+            opp_id = fix["opponent_id"]
+            is_home = fix["is_home"]
+            pdata = {"raw": raw, "minutes": raw.get("minutes", 0)}
+            prof = client.build_player_profile(pdata, use_eye_test=use_eye_test)
+
+            # Canonical match key: (event, home_id, away_id)
+            if opp_id and opp_id != 0:
+                m_key = (fix.get("event"), tid, opp_id) if is_home else (fix.get("event"), opp_id, tid)
+            else:
+                m_key = (fix.get("event"), tid, 0)
+
+            idx = len(player_entries)
+            player_entries.append({
+                "raw": raw,
+                "prof": prof,
+                "fix": fix,
+                "pos": pos_map.get(raw["element_type"], "MID"),
+                "team_id": tid,
+                "is_home": is_home,
+            })
+            fixture_groups.setdefault(m_key, []).append(idx)
+
+        results_by_idx: List[Optional[Dict[str, Any]]] = [None] * len(player_entries)
+
+        for m_key, indices in fixture_groups.items():
+            _, home_id, away_id = m_key
+            home_idx = [i for i in indices if player_entries[i]["team_id"] == home_id]
+            away_idx = [i for i in indices if player_entries[i]["team_id"] == away_id]
+
+            # 1. Sample shared match scoreline (home_goals, away_goals) via NB (Gamma-Poisson k=7.0)
+            def _team_lambda(att_tid: int, def_tid: int, home_team: bool) -> float:
+                if p_mod.get("ready") and att_tid in p_mod.get("att", {}) and def_tid in p_mod.get("def", {}):
+                    mu = p_mod["mu"]
+                    ha = p_mod["home_adv"]
+                    return max(0.35, math.exp(mu + (ha if home_team else 0.0) + p_mod["att"][att_tid] + p_mod["def"][def_tid]))
+                # Fallback from player profile team_xGC
+                sample_def = away_idx if home_team else home_idx
+                if sample_def:
+                    return max(0.35, player_entries[sample_def[0]]["prof"].team_xGC)
+                return 1.35
+
+            lam_h = _team_lambda(home_id, away_id, True)
+            lam_a = _team_lambda(away_id, home_id, False) if away_id != 0 else 1.35
+            nb_k = 7.0
+            team_goals_h = rng.poisson(rng.gamma(nb_k, lam_h / nb_k, size=n_simulations))
+            team_goals_a = rng.poisson(rng.gamma(nb_k, lam_a / nb_k, size=n_simulations))
+
+            # 2. Simulate minutes, attacking events, defensive outcomes, cards, saves, DefCon per side
+            match_indices = home_idx + away_idx
+            M = len(match_indices)
+            mins_mat = np.zeros((M, n_simulations), dtype=int)
+            goals_mat = np.zeros((M, n_simulations), dtype=int)
+            assists_mat = np.zeros((M, n_simulations), dtype=int)
+            cs_mat = np.zeros((M, n_simulations), dtype=bool)
+            gc_mat = np.zeros((M, n_simulations), dtype=int)
+            saves_mat = np.zeros((M, n_simulations), dtype=int)
+            pen_save_mat = np.zeros((M, n_simulations), dtype=int)
+            pen_miss_mat = np.zeros((M, n_simulations), dtype=int)
+            def_act_mat = np.zeros((M, n_simulations), dtype=int)
+            defcon_pts_mat = np.zeros((M, n_simulations), dtype=int)
+            yc_mat = np.zeros((M, n_simulations), dtype=bool)
+            rc_mat = np.zeros((M, n_simulations), dtype=bool)
+
+            for side_indices, offset, team_goals, opp_goals in [
+                (home_idx, 0, team_goals_h, team_goals_a),
+                (away_idx, len(home_idx), team_goals_a, team_goals_h),
+            ]:
+                S = len(side_indices)
+                if S == 0:
+                    continue
+                side_mins = np.zeros((S, n_simulations), dtype=int)
+                w_goal = np.zeros((S, n_simulations), dtype=float)
+                w_asst = np.zeros((S, n_simulations), dtype=float)
+
+                for j, p_idx in enumerate(side_indices):
+                    prof = player_entries[p_idx]["prof"]
+                    u_role = rng.random(n_simulations)
+                    starts = u_role < prof.start_prob
+                    m_arr = np.zeros(n_simulations, dtype=int)
+
+                    if prof.start_prob > 0:
+                        n_st = int(np.sum(starts))
+                        if n_st > 0:
+                            st_m = np.rint(rng.normal(prof.expected_start_mins, prof.start_mins_std, size=n_st)).astype(int)
+                            st_m = np.clip(st_m, 45, 90)
+                            if prof.start_mins_std >= 12.0:
+                                hook = rng.random(n_st) < 0.12
+                                st_m[hook] = 45
+                            m_arr[starts] = st_m
+
+                    sub_cond = prof.sub_on_prob / max(1.0 - prof.start_prob, 0.001)
+                    if sub_cond > 0:
+                        not_st = ~starts
+                        sub_mask = not_st & (rng.random(n_simulations) < sub_cond)
+                        n_sub = int(np.sum(sub_mask))
+                        if n_sub > 0:
+                            sub_m = np.rint(rng.normal(prof.sub_mins_avg, 6.0, size=n_sub)).astype(int)
+                            m_arr[sub_mask] = np.clip(sub_m, 5, 45)
+
+                    side_mins[j] = m_arr
+                    mins_mat[offset + j] = m_arr
+                    frac = m_arr / 90.0
+
+                    pen_xg90 = (prof.pen_team_rate * prof.pen_conv_rate) if prof.is_pen_taker else 0.0
+                    w_goal[j] = (prof.npxG90 + pen_xg90) * frac
+                    w_asst[j] = prof.xA90 * frac
+
+                    # Penalty misses (-2)
+                    if prof.is_pen_taker and prof.pen_team_rate > 0:
+                        p_miss = prof.pen_team_rate * (1.0 - prof.pen_conv_rate) * frac
+                        pen_miss_mat[offset + j] = (rng.random(n_simulations) < p_miss).astype(int)
+
+                    # Correlated clean sheet & goals conceded from opponent team_goals
+                    full_mask = m_arr >= 89
+                    part_mask = (m_arr > 0) & (m_arr < 89)
+                    gc_arr = np.zeros(n_simulations, dtype=int)
+                    gc_arr[full_mask] = opp_goals[full_mask]
+                    if np.any(part_mask):
+                        gc_arr[part_mask] = rng.binomial(opp_goals[part_mask], m_arr[part_mask] / 90.0)
+                    gc_mat[offset + j] = gc_arr
+                    cs_mat[offset + j] = (m_arr >= 60) & (gc_arr == 0)
+
+                    # GKP saves & penalty saves
+                    if prof.position == "GKP":
+                        active = m_arr > 0
+                        if np.any(active):
+                            lam_sv = np.maximum(0.4, prof.saves_per_90 * frac[active])
+                            saves_mat[offset + j, active] = rng.poisson(lam_sv)
+                            ps_prob = 0.12 * 0.18 * frac[active]
+                            pen_save_mat[offset + j, active] = (rng.random(int(np.sum(active))) < ps_prob).astype(int)
+
+                    # DefCon (Negative Binomial with empirical position dispersion)
+                    if prof.position in ("DEF", "MID", "FWD") and prof.defensive_contrib_per_90 > 0:
+                        eff_def = prof.defensive_contrib_per_90 * frac
+                        act_mask = eff_def > 0.05
+                        if np.any(act_mask):
+                            disp = 1.45 if prof.position == "DEF" else 1.25
+                            r_d = np.maximum(0.5, eff_def[act_mask] / (disp - 1.0))
+                            g_samp = rng.gamma(r_d, eff_def[act_mask] / r_d)
+                            d_acts = rng.poisson(g_samp)
+                            def_act_mat[offset + j, act_mask] = d_acts
+                            thr = ScoringRules.def_threshold_cbit if prof.position == "DEF" else ScoringRules.mid_fwd_threshold_cbirt
+                            defcon_pts_mat[offset + j, act_mask] = np.where(d_acts >= thr, ScoringRules.defensive_contribution_pts, 0)
+
+                    # Cards
+                    active = m_arr > 0
+                    if np.any(active):
+                        yc = np.zeros(n_simulations, dtype=bool)
+                        yc[active] = rng.random(int(np.sum(active))) < (prof.yellow_card_prob * frac[active])
+                        yc_mat[offset + j] = yc
+                        no_yc = active & (~yc)
+                        if np.any(no_yc):
+                            rc_mat[offset + j, no_yc] = rng.random(int(np.sum(no_yc))) < (prof.red_card_prob * frac[no_yc])
+
+                # Vectorized scoreline goal & assist allocation across team_goals
+                max_g = int(np.max(team_goals)) if n_simulations > 0 else 0
+                side_goals = np.zeros((S, n_simulations), dtype=int)
+                side_assists = np.zeros((S, n_simulations), dtype=int)
+                sum_wg = np.sum(w_goal, axis=0)
+
+                for g_slot in range(1, max_g + 1):
+                    active_g = (team_goals >= g_slot) & (sum_wg > 1e-9)
+                    cols = np.where(active_g)[0]
+                    if len(cols) == 0:
+                        break
+                    wg_sub = w_goal[:, cols]
+                    cdf_g = np.cumsum(wg_sub, axis=0) / sum_wg[cols]
+                    # 3% own-goal sink so player goals reflect ~97% of team goals
+                    u_g = rng.random(len(cols))
+                    non_og = u_g < 0.97
+                    if not np.any(non_og):
+                        continue
+                    cols_p = cols[non_og]
+                    u_scaled = u_g[non_og] / 0.97
+                    scorer = np.argmax(cdf_g[:, non_og] >= u_scaled, axis=0)
+                    np.add.at(side_goals, (scorer, cols_p), 1)
+
+                    # Assist allocation (~89% of goals have an FPL assist, excluding the scorer)
+                    has_a = rng.random(len(cols_p)) < 0.89
+                    if np.any(has_a):
+                        cols_a = cols_p[has_a]
+                        sc_a = scorer[has_a]
+                        wa_sub = w_asst[:, cols_a].copy()
+                        wa_sub[sc_a, np.arange(len(cols_a))] = 0.0
+                        sum_wa = np.sum(wa_sub, axis=0)
+                        valid_a = sum_wa > 1e-9
+                        if np.any(valid_a):
+                            cols_av = cols_a[valid_a]
+                            cdf_a = np.cumsum(wa_sub[:, valid_a], axis=0) / sum_wa[valid_a]
+                            assister = np.argmax(cdf_a >= rng.random(len(cols_av)), axis=0)
+                            np.add.at(side_assists, (assister, cols_av), 1)
+
+                goals_mat[offset:offset + S] = side_goals
+                assists_mat[offset:offset + S] = side_assists
+
+            # 3. Compute Match-Level BPS and award 3/2/1 bonus points by match rank
+            bps = np.full((M, n_simulations), -9999.0, dtype=float)
+            for j, p_idx in enumerate(match_indices):
+                pos = player_entries[p_idx]["pos"]
+                m_arr = mins_mat[j]
+                active = m_arr > 0
+                if not np.any(active):
+                    continue
+                n_act = int(np.sum(active))
+                m60 = (m_arr[active] >= 60).astype(float)
+                g_a = goals_mat[j, active].astype(float)
+                a_a = assists_mat[j, active].astype(float)
+                cs_a = cs_mat[j, active].astype(float)
+                gc_a = gc_mat[j, active].astype(float)
+                sv_a = saves_mat[j, active].astype(float)
+                dc_a = def_act_mat[j, active].astype(float)
+                yc_a = yc_mat[j, active].astype(float)
+                rc_a = rc_mat[j, active].astype(float)
+                ps_a = pen_save_mat[j, active].astype(float)
+                pm_a = pen_miss_mat[j, active].astype(float)
+
+                if pos == "GKP":
+                    b = 3.5 + 6.0 * m60 + 12.0 * cs_a - 4.0 * gc_a + 3.0 * sv_a + 10.0 * ps_a - 4.0 * yc_a + rng.normal(0.0, 2.5, n_act)
+                elif pos == "DEF":
+                    b = 3.7 + 7.5 * m60 + 14.0 * g_a + 12.0 * a_a + 12.0 * cs_a - 4.0 * gc_a + 0.5 * dc_a - 4.0 * yc_a - 12.0 * rc_a + rng.normal(0.0, 4.1, n_act)
+                elif pos == "MID":
+                    b = 3.1 + 5.8 * m60 + 21.0 * g_a + 11.5 * a_a + 0.6 * dc_a - 3.5 * yc_a - 10.0 * rc_a - 8.0 * pm_a + rng.normal(0.0, 4.2, n_act)
+                else:  # FWD
+                    b = 3.0 + 2.3 * m60 + 26.5 * g_a + 9.5 * a_a + 0.5 * dc_a - 4.0 * yc_a - 9.0 * rc_a - 9.5 * pm_a + rng.normal(0.0, 3.4, n_act)
+                bps[j, active] = b
+
+            bps_int = np.rint(bps).astype(int)
+            bonus_mat = np.zeros((M, n_simulations), dtype=int)
+            top1 = np.max(bps_int, axis=0)
+            m1 = (bps_int == top1) & (top1 > -9000)
+            n1 = np.sum(m1, axis=0)
+            bonus_mat[m1] = 3
+
+            bps2 = np.where(m1, -9999, bps_int)
+            top2 = np.max(bps2, axis=0)
+            m2 = (bps2 == top2) & (top2 > -9000)
+            n2 = np.sum(m2, axis=0)
+            bonus_mat[m2 & (n1 == 1)] = 2
+            bonus_mat[m2 & (n1 == 2)] = 1
+
+            bps3 = np.where(m2, -9999, bps2)
+            top3 = np.max(bps3, axis=0)
+            m3 = (bps3 == top3) & (top3 > -9000)
+            bonus_mat[m3 & (n1 == 1) & (n2 == 1)] = 1
+
+            # 4. Assemble total FPL points & summaries for every player in the fixture
+            for j, p_idx in enumerate(match_indices):
+                ent = player_entries[p_idx]
+                raw = ent["raw"]
+                prof = ent["prof"]
+                fix = ent["fix"]
+                pos = ent["pos"]
+                m_arr = mins_mat[j]
+
+                pts = np.zeros(n_simulations, dtype=int)
+                pts += np.where(m_arr >= 60, ScoringRules.appearance_60_plus, np.where(m_arr > 0, ScoringRules.appearance_1_to_59, 0))
+                pts += goals_mat[j] * ScoringRules.get_goal_points(pos)
+                pts += assists_mat[j] * ScoringRules.assist
+                pts += pen_miss_mat[j] * ScoringRules.pen_miss
+                pts += cs_mat[j].astype(int) * ScoringRules.get_clean_sheet_points(pos)
+                if pos in ("DEF", "GKP"):
+                    pts += (gc_mat[j] // 2) * ScoringRules.conceded_2_goals
+                if pos == "GKP":
+                    pts += (saves_mat[j] // 3) * ScoringRules.save_3_shots
+                    pts += pen_save_mat[j] * ScoringRules.pen_save
+                pts += defcon_pts_mat[j]
+                pts += yc_mat[j].astype(int) * ScoringRules.yellow_card
+                pts += rc_mat[j].astype(int) * ScoringRules.red_card
+                pts += bonus_mat[j]
+
+                vals, counts = np.unique(pts, return_counts=True)
+                dist = {int(v): round(float(c / n_simulations), 4) for v, c in zip(vals, counts)}
+                mean_xp = float(np.mean(pts))
+                price = round(float(raw.get("now_cost") or 0) / 10.0, 1)
+                ppm = round(mean_xp / price, 2) if price > 0 else 0.0
+                cs_prob = round(prof.team_clean_sheet_prob * 100, 1) if pos != "FWD" else 0.0
+                defcon_prob = round(float(np.mean(defcon_pts_mat[j] > 0)) * 100, 1)
+
+                results_by_idx[p_idx] = {
+                    "id": raw["id"],
+                    "name": raw["web_name"],
+                    "full_name": f"{raw['first_name']} {raw['second_name']}",
+                    "team": prof.team,
+                    "team_id": ent["team_id"],
+                    "position": pos,
+                    "price": price,
+                    "minutes": raw.get("minutes", 0),
+                    "status": raw.get("status", "a"),
+                    "form": float(raw.get("form") or 0.0),
+                    "selected_by_percent": float(raw.get("selected_by_percent") or 0.0),
+                    "npxg90": prof.npxG90,
+                    "xa90": prof.xA90,
+                    "def_contrib90": prof.defensive_contrib_per_90,
+                    "saves90": prof.saves_per_90,
+                    "start_prob": round(prof.start_prob * 100, 0),
+                    "xp": round(mean_xp, 2),
+                    "ppm": ppm,
+                    "sigma": round(float(np.std(pts)), 2),
+                    "floor": round(float(np.percentile(pts, 10)), 1),
+                    "median": round(float(np.median(pts)), 1),
+                    "ceiling": round(float(np.percentile(pts, 90)), 1),
+                    "haul_prob": round(float(np.mean(pts >= 10)) * 100, 1),
+                    "defcon_prob": defcon_prob,
+                    "cs_prob": cs_prob,
+                    "fixtures": [{
+                        "event": fix.get("event"),
+                        "opponent": fix.get("display", "Upcoming"),
+                        "opponent_name": fix.get("opponent_name", "Opponent"),
+                        "is_home": fix.get("is_home", True),
+                        "fdr": fix.get("fdr", 3),
+                        "match_xp": round(mean_xp, 2),
+                        "cs_prob": cs_prob,
+                        "defcon_prob": defcon_prob,
+                    }],
+                    "distribution": dist,
+                    "simulations": n_simulations,
+                    "eye_test_rating": prof.eye_test_rating,
+                    "eye_test_verdict": prof.eye_test_verdict,
+                    "eye_test_note": prof.eye_test_note,
+                    "eye_test_attack_mult": prof.eye_test_attack_mult,
+                    "eye_test_defense_mult": prof.eye_test_defense_mult,
+                    "eye_test_trend": prof.eye_test_trend,
+                    "eye_test_trend_delta": prof.eye_test_trend_delta,
+                    "eye_test_ratings_history": prof.eye_test_ratings_history,
+                    "eye_test_gameweeks": prof.eye_test_gameweeks,
+                }
+
+        return [r for r in results_by_idx if r is not None]
 
 
