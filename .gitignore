@@ -22,3 +22,5 @@ ENV/
 
 # Caches
 .pytest_cache/
+.fpl_cache/backtest/
+

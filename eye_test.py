@@ -214,9 +214,15 @@ class EyeTestManager:
         self._name_eval_map = {}
         self._id_history_map = {}
         self._name_history_map = {}
+        self._mean_att_mult = 1.0
+        self._mean_def_mult = 1.0
         reports = self.get_all_reports()
+        att_vals: List[float] = []
+        def_vals: List[float] = []
         for rep in reports:
             for p_eval in rep.players.values():
+                att_vals.append(float(p_eval.suggested_attack_mult))
+                def_vals.append(float(p_eval.suggested_defense_mult))
                 if p_eval.element_id is not None:
                     if p_eval.element_id not in self._id_eval_map:
                         self._id_eval_map[p_eval.element_id] = (p_eval, rep)
@@ -230,6 +236,10 @@ class EyeTestManager:
                     if norm not in self._name_history_map:
                         self._name_history_map[norm] = []
                     self._name_history_map[norm].append((p_eval, rep))
+        if att_vals:
+            self._mean_att_mult = sum(att_vals) / len(att_vals)
+        if def_vals:
+            self._mean_def_mult = sum(def_vals) / len(def_vals)
 
     def get_player_evaluation(
         self,
@@ -328,8 +338,11 @@ class EyeTestManager:
         else:
             trend = "STEADY"
 
-        eff_att = round(sum(w * p.suggested_attack_mult for w, (p, r) in zip(weights, recent_entries)), 2)
-        eff_def = round(sum(w * p.suggested_defense_mult for w, (p, r) in zip(weights, recent_entries)), 2)
+        raw_att = sum(w * p.suggested_attack_mult for w, (p, r) in zip(weights, recent_entries))
+        raw_def = sum(w * p.suggested_defense_mult for w, (p, r) in zip(weights, recent_entries))
+        # Center modifiers around 1.00 using cohort mean so scouting notes are zero-mean relative nudges
+        eff_att = round(min(1.12, max(0.90, raw_att / max(0.85, self._mean_att_mult))), 2)
+        eff_def = round(min(1.08, max(0.92, raw_def / max(0.85, self._mean_def_mult))), 2)
 
         latest_p, latest_r = recent_entries[-1]
         gw_seq = " → ".join(f"GW{r.gameweek} ({p.rating:.1f})" for p, r in recent_entries)

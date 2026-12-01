@@ -267,9 +267,9 @@ def run_live_fpl_flow(
         multi_summary = simulator.run_multi_fixtures(profiles, n_simulations=sims)
         multi_summary.print_ascii_report()
 
-        chart_file = plot_path or f"{profiles[0].name.lower().replace(' ', '_')}_{len(profiles)}fixtures_simulation.png"
-        simulator.plot_multi_fixture(multi_summary, output_path=chart_file)
-        print(f"[✔] Multi-fixture 2-panel chart saved to: {chart_file}\n")
+        if plot_path:
+            simulator.plot_multi_fixture(multi_summary, output_path=plot_path)
+            print(f"[✔] Multi-fixture 2-panel chart saved to: {plot_path}\n")
         return
 
     # Single fixture mode (default or with override)
@@ -307,9 +307,9 @@ def run_live_fpl_flow(
     summary = simulator.run(profile, n_simulations=sims)
     summary.print_ascii_report()
 
-    chart_file = plot_path or f"{profile.name.lower().replace(' ', '_')}_fpl_simulation.png"
-    simulator.plot_single_player(summary, output_path=chart_file)
-    print(f"[✔] Visual 2-panel chart saved to: {chart_file}\n")
+    if plot_path:
+        simulator.plot_single_player(summary, output_path=plot_path)
+        print(f"[✔] Visual 2-panel chart saved to: {plot_path}\n")
 
 
 def main():
@@ -373,9 +373,9 @@ def main():
         print(f"\n[*] Running {args.sims:,} simulations for {player.name} ({player.position})...")
         summary = simulator.run(player, n_simulations=args.sims)
         summary.print_ascii_report()
-        plot_path = args.plot or f"{player.name.lower().replace(' ', '_')}_simulation.png"
-        simulator.plot_single_player(summary, output_path=plot_path)
-        print(f"[✔] Detailed 2-panel chart saved to: {plot_path}\n")
+        if args.plot:
+            simulator.plot_single_player(summary, output_path=args.plot)
+            print(f"[✔] Detailed 2-panel chart saved to: {args.plot}\n")
         return
 
     # Mode 2: Preset comparison requested
@@ -385,9 +385,9 @@ def main():
         summaries = [simulator.run(p, n_simulations=args.sims) for p in presets]
         for s in summaries:
             s.print_ascii_report()
-        plot_path = args.plot or "fpl_simulation_results.png"
-        simulator.plot_comparison(summaries, output_path=plot_path)
-        print(f"[✔] Comparative chart saved to: {plot_path}\n")
+        if args.plot:
+            simulator.plot_comparison(summaries, output_path=args.plot)
+            print(f"[✔] Comparative chart saved to: {args.plot}\n")
         return
 
     # Mode 3: Interactive Menu
@@ -427,18 +427,18 @@ def main():
         print(f"\n[*] Running {args.sims:,} Monte Carlo simulations for {player.name}...")
         summary = simulator.run(player, n_simulations=args.sims)
         summary.print_ascii_report()
-        plot_path = args.plot or f"{player.name.lower().replace(' ', '_')}_simulation.png"
-        simulator.plot_single_player(summary, output_path=plot_path)
-        print(f"[✔] Detailed 2-panel chart (PMF + Exceedance Curve) saved to: {plot_path}\n")
+        if args.plot:
+            simulator.plot_single_player(summary, output_path=args.plot)
+            print(f"[✔] Detailed 2-panel chart (PMF + Exceedance Curve) saved to: {args.plot}\n")
 
     elif choice == "3":
         presets = get_preset_players()
         summaries = [simulator.run(p, n_simulations=args.sims) for p in presets]
         for s in summaries:
             s.print_ascii_report()
-        plot_path = args.plot or "fpl_simulation_results.png"
-        simulator.plot_comparison(summaries, output_path=plot_path)
-        print(f"[✔] Comparative chart saved to: {plot_path}\n")
+        if args.plot:
+            simulator.plot_comparison(summaries, output_path=args.plot)
+            print(f"[✔] Comparative chart saved to: {args.plot}\n")
 
     elif choice == "4":
         presets = get_preset_players()
